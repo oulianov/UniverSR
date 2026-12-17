@@ -199,6 +199,22 @@ def apply_lora(model: nn.Module, config: Any) -> list[str]:
     return wrapped
 
 
+@torch.no_grad()
+def merge_lora(model: nn.Module) -> None:
+    """Add every adapter to the weights it wraps: same outputs, no extra layers."""
+    for name, module in list(model.named_modules()):
+        if isinstance(module, LoRALinear):
+            base, delta = module.base_linear, module.lora_B.weight @ module.lora_A.weight
+        elif isinstance(module, LoRAConv2d1x1):
+            base = module.base_conv
+            delta = torch.einsum("orhw,rihw->oihw", module.lora_B.weight, module.lora_A.weight)
+        else:
+            continue
+        base.weight += module.scale * delta
+        parent, child_name = _get_parent_module(model, name)
+        setattr(parent, child_name, base)
+
+
 def mark_only_lora_trainable(model: nn.Module) -> None:
     for parameter in model.parameters():
         parameter.requires_grad = False

@@ -1,18 +1,11 @@
-from collections import defaultdict
-import logging
 import math
-import os
-import time
 from abc import ABC, abstractmethod
-from typing import Optional
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange
 from timm.models.layers import DropPath, trunc_normal_
-
-logger = logging.getLogger(__name__)
 
 class ConditionalVectorFieldModel(nn.Module, ABC):
     """
@@ -90,7 +83,8 @@ class GRN(nn.Module):
     def forward(self, x):
         Gx = torch.norm(x, p=2, dim=(1,2), keepdim=True)
         Nx = Gx / (Gx.mean(dim=-1, keepdim=True) + 1e-6)
-        return self.gamma * (x * Nx) + self.beta + x
+        # gamma * (x * Nx) + beta + x, without its full-size temporary tensors.
+        return torch.addcmul(self.beta, x, 1 + self.gamma * Nx)
     
 class LayerNorm(nn.Module):
     """ LayerNorm that supports two data formats: channels_last (default) or channels_first. 
@@ -333,8 +327,6 @@ class ConvNeXtUNetCond(ConditionalVectorFieldModel):
             self.decoders.append(DecoderBlock(dim_in, dim_out, depths[i], drop_path, time_dim))
         
         self.final_conv = nn.Conv2d(dims[0], out_channels, kernel_size=1)
-        self.debug_logs = False
-        self._forward_profile: Optional[dict[str, object]] = None
         self.apply(self._init_weights)
 
     def _init_weights(self, m):
@@ -351,40 +343,56 @@ class ConvNeXtUNetCond(ConditionalVectorFieldModel):
             f"After padding, time dim:{x.shape(-1)} must be multiples of {self.strides}"        
         return x, pad_len
 
-    def _debug_logs_enabled(self) -> bool:
-        env_value = os.environ.get("UNIVERSR_DEBUG_LOGS", "").strip().lower()
-        return bool(self.debug_logs) or env_value in {"1", "true", "yes", "on"}
+    def sr_index(self, sr_khz: int) -> torch.Tensor:
+        """Index [1] of a supported input rate, as the methods below take it."""
+        return torch.tensor([self.sr_to_idx[sr_khz]], device=self.uncond_emb.device)
 
-    @staticmethod
-    def _sync_timing_device(device: torch.device) -> None:
-        if device.type == "cuda" and torch.cuda.is_available():
-            torch.cuda.synchronize(device)
+    def encode_condition(self, y, sr_index):
+        """
+        Encode the low band once: the result depends neither on the noisy
+        spectrum nor on the time, so a solver reuses it at every step.
 
-    def _start_timing(self, device: torch.device) -> float:
-        self._sync_timing_device(device)
-        return time.perf_counter()
+        y : condition lr spectrum [B,2,F1,T], T a multiple of ``strides``
+        returns: [B,D,T]
+        """
+        pe_low = self.freq_pos_enc()[:y.shape[2], :]                  # [F1,D]
+        sr_emb = self.sr_embedder(sr_index).expand(y.shape[0], -1)    # [B,D]
+        return self.conditioning_encoder(y, pe_low, sr_emb)
 
-    def _finish_timing(self, started_at: float, device: torch.device) -> float:
-        self._sync_timing_device(device)
-        return time.perf_counter() - started_at
+    def unconditional(self, batch, frames):
+        """The condition of the unguided branch [B,D,T]."""
+        return self.uncond_emb.reshape(1, self.cond_dim, 1).expand(batch, self.cond_dim, frames)
 
-    def reset_forward_profile(self) -> None:
-        self._forward_profile = {
-            "calls": 0,
-            "totals": defaultdict(float),
-        }
+    def predict(self, x, t, sr_index, y_cond):
+        """
+        Velocity [B,2,F2,T] from the noisy spectrum and an encoded condition.
 
-    def consume_forward_profile(self) -> dict[str, object]:
-        if self._forward_profile is None:
-            return {"calls": 0, "totals": {}}
+        x : x_t noisy spec [B,2,F2,T], T a multiple of ``strides``
+        t : time [B] or [1]
+        """
+        hf_start_bin = self.total_freq_bins - self.hr_freq_bins       # 512 - 432
+        pe_high = self.freq_pos_enc()[hf_start_bin:, :]               # [F2,D]
+        t_embed = self.time_embedder(t) + self.sr_projector(self.sr_embedder(sr_index))
 
-        profile = {
-            "calls": int(self._forward_profile["calls"]),
-            "totals": dict(self._forward_profile["totals"]),
-        }
-        self._forward_profile = None
-        return profile
-        
+        # FiLM Conditioning of freq-bins
+        gamma_high, beta_high = torch.chunk(self.film_generator(pe_high), chunks=2, dim=-1)
+        gamma_high = rearrange(gamma_high, 'f d -> 1 d f 1')          # [1,D,F2,1]
+        beta_high = rearrange(beta_high, 'f d -> 1 d f 1')            # [1,D,F2,1]
+        spatial_cond = y_cond.unsqueeze(2) * gamma_high + beta_high   # [B,D,F2,T]
+        x = self.init_conv(torch.cat([x, spatial_cond], dim=1))       # [B,2+D,F2,T]
+
+        skip_connections = [x]
+        for encoder in self.encoders:
+            x = encoder(x, t_embed)
+            skip_connections.append(x)
+        x = self.midcoder(x, t_embed)
+        for decoder in self.decoders:
+            skip = skip_connections.pop()
+            if x.shape != skip.shape:
+                x = nn.functional.interpolate(x, size=skip.shape[2:])
+            x = decoder(x + skip, t_embed)
+        return self.final_conv(x + skip_connections.pop())
+
     def forward(self, x, t, y, sr_values):
         """
         x : x_t noisy spec [B,2,F,T]
@@ -392,164 +400,24 @@ class ConvNeXtUNetCond(ConditionalVectorFieldModel):
         y : condition lr spectrum [B,2,F,T]
         sr_values: input sampling_rate [B] or [1] 
         """
-        debug_logs_enabled = self._debug_logs_enabled()
-        profile = self._forward_profile
-        if debug_logs_enabled and profile is None:
-            self.reset_forward_profile()
-            profile = self._forward_profile
-            ephemeral_profile = True
-        else:
-            ephemeral_profile = False
-
-        if debug_logs_enabled:
-            stage_timings = defaultdict(float)
-            first_call = int(profile["calls"]) == 0 if profile is not None else True
-            if first_call:
-                logger.info(
-                    "[UniverSR] Forward[1] start: x=%s t=%s y=%s sr_values=%s",
-                    tuple(x.shape),
-                    tuple(t.shape),
-                    None if y is None else tuple(y.shape),
-                    sr_values.tolist() if hasattr(sr_values, "tolist") else sr_values,
-                )
-
-        # Pad logic
-        if debug_logs_enabled:
-            stage_start = self._start_timing(x.device)
         x, pad_len = self._pad_frames(x)
-        if pad_len > 0 and y is not None:
-            y = torch.nn.functional.pad(y, [0, pad_len, 0, 0], mode='reflect')
-        B, _, F, T = x.shape
-        if debug_logs_enabled:
-            stage_timings["pad_and_align"] += self._finish_timing(stage_start, x.device)
-        
-        # get number of lr bins for input sr
-        if debug_logs_enabled:
-            stage_start = self._start_timing(x.device)
-        if isinstance(sr_values, int):
-            current_sr = sr_values
-        else:
-            current_sr = sr_values[0].item() if hasattr(sr_values[0], 'item') else sr_values[0]
-        
-        lr_bin_count = self.sr_to_lr_bins[current_sr]
-        
-        # freq pe
-        pe_full = self.freq_pos_enc()          # [F,D]
-        pe_low = pe_full[:lr_bin_count,:]      # [F1,D]
-        hf_start_bin = self.total_freq_bins - self.hr_freq_bins # 512 - 432
-        pe_high = pe_full[hf_start_bin:, :]    # [F2=432,D]
+        B, _, _, T = x.shape
+        sr_khz = sr_values if isinstance(sr_values, int) else int(sr_values[0])
+        sr_index = self.sr_index(sr_khz)
 
-        # time / sr embedding
-        t_embed = self.time_embedder(t) # [B,timedim]
-        sr_idx = self.sr_to_idx[current_sr]
-        sr_emb = self.sr_embedder(torch.tensor([sr_idx], device=x.device)).expand(B,-1) # [B, D]
-        t_embed = t_embed + self.sr_projector(sr_emb) # [B, timedim]
-        if debug_logs_enabled:
-            stage_timings["condition_setup"] += self._finish_timing(stage_start, x.device)
-        
-        if debug_logs_enabled:
-            stage_start = self._start_timing(x.device)
-        if y is not None:    # (Training) 
-            y_cond_real = self.conditioning_encoder(y, pe_low, sr_emb)   # [B,D,T]    
-            # Uncond token masking
+        y_cond = self.unconditional(B, T)
+        if y is not None:
+            y, _ = self._pad_frames(y)
+            encoded = self.encode_condition(y, sr_index)
             if self.training and self.cond_dropout_prob > 0:
                 # random mask for uncond
-                mask = (torch.rand(B, device=x.device) < self.cond_dropout_prob) # [B]
-                uncond = self.uncond_emb.reshape(1,self.cond_dim,1).expand(B,self.cond_dim,T) # [B,D,T]
-                y_cond = torch.where(mask.reshape(B,1,1), uncond, y_cond_real)
+                mask = torch.rand(B, device=x.device) < self.cond_dropout_prob
+                y_cond = torch.where(mask.reshape(B, 1, 1), y_cond, encoded)
             else:
-                y_cond = y_cond_real
-        else: # Unconditional (inference)
-            y_cond = self.uncond_emb.reshape(1,self.cond_dim,1).expand(B,self.cond_dim,T)
-        if debug_logs_enabled:
-            stage_timings["conditioning_encoder"] += self._finish_timing(stage_start, x.device)
+                y_cond = encoded
 
-        y_cond = y_cond.unsqueeze(2)                            # [B,D,1,T]
-                
-        # FiLM Conditioning of freq-bins
-        if debug_logs_enabled:
-            stage_start = self._start_timing(x.device)
-        film_params = self.film_generator(pe_high) # [F2,D] -> [F2,2D]
-        gamma_high, beta_high = torch.chunk(film_params, chunks=2, dim=-1) # [F2, D]
-        gamma_high = rearrange(gamma_high, 'f d -> 1 d f 1') # [1,D,F2,1]
-        beta_high = rearrange(beta_high, 'f d -> 1 d f 1')   # [1,D,F2,1]
-        spatial_cond = y_cond * gamma_high + beta_high # [B,D,F2,T]
-        
-        x = torch.cat([x, spatial_cond], dim=1) # [B,2+D,F2,T]
-        if debug_logs_enabled:
-            stage_timings["film_and_concat"] += self._finish_timing(stage_start, x.device)
-
-        if debug_logs_enabled:
-            stage_start = self._start_timing(x.device)
-        x = self.init_conv(x)
-        if debug_logs_enabled:
-            stage_timings["init_conv"] += self._finish_timing(stage_start, x.device)
-        skip_connections = [x]
-        
-        for idx, encoder in enumerate(self.encoders):
-            if debug_logs_enabled:
-                stage_start = self._start_timing(x.device)
-            x = encoder(x, t_embed)
-            if debug_logs_enabled:
-                stage_timings[f"encoder_{idx}"] += self._finish_timing(stage_start, x.device)
-            skip_connections.append(x)
-        
-        if debug_logs_enabled:
-            stage_start = self._start_timing(x.device)
-        x = self.midcoder(x, t_embed)
-        if debug_logs_enabled:
-            stage_timings["midcoder"] += self._finish_timing(stage_start, x.device)
-
-        for idx, decoder in enumerate(self.decoders):
-            skip = skip_connections.pop()
-            if x.shape != skip.shape:
-                x = nn.functional.interpolate(x, size=skip.shape[2:])
-            if debug_logs_enabled:
-                stage_start = self._start_timing(x.device)
-            x = x + skip
-            x = decoder(x, t_embed)
-            if debug_logs_enabled:
-                stage_timings[f"decoder_{idx}"] += self._finish_timing(stage_start, x.device)
-
-        skip = skip_connections.pop()
-        x = x + skip
-        if debug_logs_enabled:
-            stage_start = self._start_timing(x.device)
-        x = self.final_conv(x)
-        if debug_logs_enabled:
-            stage_timings["final_conv"] += self._finish_timing(stage_start, x.device)
-
-        # Crop out
-        if debug_logs_enabled:
-            stage_start = self._start_timing(x.device)
-        if pad_len:
-            x = x[...,:-pad_len]
-        if debug_logs_enabled:
-            stage_timings["crop"] += self._finish_timing(stage_start, x.device)
-
-            if profile is not None:
-                profile["calls"] += 1
-                for stage_name, elapsed_s in stage_timings.items():
-                    profile["totals"][stage_name] += elapsed_s
-
-            if first_call:
-                logger.info(
-                    "[UniverSR] Forward[1] output: %s pad_len=%s current_sr=%s",
-                    tuple(x.shape),
-                    pad_len,
-                    current_sr,
-                )
-                logger.info(
-                    "[UniverSR] Forward[1] timings: %s",
-                    ", ".join(
-                        f"{stage_name}={elapsed_s:.3f}s"
-                        for stage_name, elapsed_s in stage_timings.items()
-                    ),
-                )
-
-            if ephemeral_profile:
-                self._forward_profile = None
-        return x
+        x = self.predict(x, t, sr_index, y_cond)
+        return x[..., :-pad_len] if pad_len else x
 
 def main():
     """

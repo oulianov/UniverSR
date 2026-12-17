@@ -15,9 +15,10 @@ import torchaudio
 import yaml
 from huggingface_hub import hf_hub_download
 
+from universr.compiled import ConditionEncoder, VelocityField, load_compiled
 from universr.models.unet import ConvNeXtUNetCond
 from universr.flow.path import OriginalCFMPath
-from universr.flow.solver import CFGVectorFieldODE, VectorFieldODE, TorchDiffeqSolver
+from universr.flow.solver import CachedConditionODE, TorchDiffeqSolver
 from universr.utils.audio import load_audio_file
 from universr.utils.spectral_ops import AmplitudeCompressedComplexSTFT
 
@@ -56,6 +57,15 @@ class UniverSR(torch.nn.Module):
         self.path = path
         self._device = device
         self.debug_logs = False
+        self.set_precision(None)
+
+    def set_precision(self, dtype: Optional[torch.dtype]) -> None:
+        """Run the network in PyTorch under autocast to dtype; None keeps float32."""
+        self.network = (ConditionEncoder(self.model, dtype), VelocityField(self.model, dtype))
+
+    def load_compiled(self, path: str) -> None:
+        """Run the network with a package written by compiled.compile_network."""
+        self.network = load_compiled(self.model, path)
 
     def _debug_logs_enabled(self) -> bool:
         env_value = os.environ.get("UNIVERSR_DEBUG_LOGS", "").strip().lower()
@@ -444,7 +454,6 @@ class UniverSR(torch.nn.Module):
                 guidance_scale,
                 self._device,
             )
-            self.model.reset_forward_profile()
             total_start = self._start_timing()
 
         # Frequency bin bookkeeping
@@ -507,10 +516,7 @@ class UniverSR(torch.nn.Module):
             )
 
         # Build ODE solver
-        if guidance_scale is not None and guidance_scale > 0 and guidance_scale != 1.0:
-            ode = CFGVectorFieldODE(net=self.model, guidance_scale=guidance_scale)
-        else:
-            ode = VectorFieldODE(net=self.model)
+        ode = CachedConditionODE(self.network, self.model, Y_lr, sr_khz, guidance_scale)
         solver = TorchDiffeqSolver(ode, method=ode_method)
 
         # Time discretization
@@ -519,9 +525,7 @@ class UniverSR(torch.nn.Module):
         # Solve ODE
         if debug_logs_enabled:
             ode_solve_start = self._start_timing()
-        x1_spec = solver.simulate(
-            x0, ts=ts, y=Y_lr, sr_values=torch.tensor([sr_khz], device=self._device)
-        )
+        x1_spec = solver.simulate(x0, ts=ts)
         if debug_logs_enabled:
             stage_timings["ode_solve"] = self._finish_timing(ode_solve_start)
             logger.info(
@@ -594,33 +598,4 @@ class UniverSR(torch.nn.Module):
                 stage_timings.get("postprocess", 0.0),
                 stage_timings.get("total", 0.0),
             )
-
-            forward_profile = self.model.consume_forward_profile()
-            if forward_profile["calls"] > 0:
-                forward_total_s = float(sum(forward_profile["totals"].values()))
-                logger.info(
-                    "[UniverSR] Forward summary: calls=%s total=%.3fs avg=%.3fs",
-                    forward_profile["calls"],
-                    forward_total_s,
-                    forward_total_s / max(1, forward_profile["calls"]),
-                )
-                top_stages = sorted(
-                    forward_profile["totals"].items(),
-                    key=lambda item: item[1],
-                    reverse=True,
-                )[:8]
-                if top_stages:
-                    stage_parts = ", ".join(
-                        (
-                            f"{name}={elapsed_s:.3f}s "
-                            f"({(elapsed_s / max(forward_total_s, 1e-9)) * 100.0:.1f}%)"
-                        )
-                        for name, elapsed_s in top_stages
-                    )
-                    logger.info("[UniverSR] Top forward stages: %s", stage_parts)
-                    logger.info(
-                        "[UniverSR] Bottleneck stage: %s at %.3fs",
-                        top_stages[0][0],
-                        top_stages[0][1],
-                    )
         return output

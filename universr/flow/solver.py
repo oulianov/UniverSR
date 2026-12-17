@@ -95,6 +95,41 @@ class CFGVectorFieldODE(ODE):
         
         return (1-self.guidance_scale) * unguided_vector_field + self.guidance_scale * guided_vector_field
 
+class CachedConditionODE(ODE):
+    """
+    The guided field of CFGVectorFieldODE for one solve: encodes the condition at
+    the first step only, and evaluates both guidance branches as one batch.
+    """
+    def __init__(self, network, net, y: torch.Tensor, sr_khz: int, guidance_scale: float | None) -> None:
+        super().__init__()
+        (self.encode_condition, self.predict), self.net = network, net
+        self.y, self.sr_khz = y, sr_khz
+        # No guidance scale, like a scale of 1 or at most 0, means the guided branch alone.
+        guided = guidance_scale is not None and guidance_scale > 0 and guidance_scale != 1.0
+        self.guidance_scale = guidance_scale if guided else 1.0
+        self.encoded = None
+
+    def _encode(self) -> tuple[torch.Tensor, torch.Tensor]:
+        y, _ = self.net._pad_frames(self.y)
+        sr_index = self.net.sr_index(self.sr_khz)
+        y_cond = self.encode_condition(y.contiguous(), sr_index)
+        if self.guidance_scale != 1.0:
+            y_cond = torch.cat([y_cond, self.net.unconditional(y_cond.shape[0], y_cond.shape[-1])])
+        return y_cond, sr_index
+
+    def drift_coefficient(self, xt: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+        if self.encoded is None:
+            self.encoded = self._encode()
+        y_cond, sr_index = self.encoded
+        frames = xt.shape[-1]
+        x, _ = self.net._pad_frames(xt)
+        x = x.repeat(y_cond.shape[0] // x.shape[0], 1, 1, 1)
+        velocity = self.predict(x, t.reshape(1), sr_index, y_cond)[..., :frames]
+        if self.guidance_scale == 1.0:
+            return velocity
+        guided, unguided = velocity.chunk(2)
+        return (1 - self.guidance_scale) * unguided + self.guidance_scale * guided
+
 class EulerSolver(Solver):
     def __init__(self, ode: ODE):
         self.ode = ode
